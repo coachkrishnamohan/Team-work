@@ -1,0 +1,6 @@
+{
+  "name": "Team Lead Tracker",
+  "description": "Simple, clean lead management and team performance tracking app for sales and lead follow-up teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
