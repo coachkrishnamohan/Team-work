@@ -5,6 +5,7 @@ import {
 } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { LogIn, Lock, Mail, User, Phone, CheckCircle2, AlertCircle } from 'lucide-react';
 
 export const LoginView: React.FC = () => {
@@ -63,13 +64,15 @@ export const LoginView: React.FC = () => {
       console.error('Auth error:', err);
       let msg = 'Unable to sign in. Please check your email and password.';
       if (err.code === 'auth/operation-not-allowed') {
-        msg = 'Email/Password authentication is disabled in your Firebase project. Please enable Email/Password provider under Firebase Console -> Authentication -> Sign-in method.';
+        msg = `[auth/operation-not-allowed] Email/Password provider is disabled in Firebase project "${firebaseConfig.projectId}". Please ensure Email/Password is enabled under Authentication -> Sign-in method in project ${firebaseConfig.projectId}.`;
       } else if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
         msg = 'Invalid email or password. Please try again.';
       } else if (err.code === 'auth/email-already-in-use') {
         msg = 'This email is already registered. Please sign in instead.';
       } else if (err.code === 'auth/weak-password') {
         msg = 'Password should be at least 6 characters long.';
+      } else if (err.code) {
+        msg = `Firebase Auth Error [${err.code}]: ${err.message || 'Authentication failed'}`;
       } else if (err.message) {
         msg = err.message;
       }
