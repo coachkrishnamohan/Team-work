@@ -13,7 +13,6 @@ export const LoginView: React.FC = () => {
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
-  const [role, setRole] = useState<'admin' | 'member'>('admin');
   
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -40,13 +39,14 @@ export const LoginView: React.FC = () => {
           ? (names[0][0] + names[names.length - 1][0]).toUpperCase()
           : name.slice(0, 2).toUpperCase();
 
+        // Public signups are strictly granted 'member' role. Admins cannot be created via public signup.
         const userData = {
           id: uid,
           uid,
           name: name.trim(),
           email: email.trim(),
           phone: phone.trim() || '+91 98765 00000',
-          role,
+          role: 'member',
           status: 'active',
           initials,
           joinedDate: new Date().toISOString().split('T')[0],
@@ -62,7 +62,9 @@ export const LoginView: React.FC = () => {
     } catch (err: any) {
       console.error('Auth error:', err);
       let msg = 'Unable to sign in. Please check your email and password.';
-      if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
+      if (err.code === 'auth/operation-not-allowed') {
+        msg = 'Email/Password authentication is disabled in your Firebase project. Please enable Email/Password provider under Firebase Console -> Authentication -> Sign-in method.';
+      } else if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
         msg = 'Invalid email or password. Please try again.';
       } else if (err.code === 'auth/email-already-in-use') {
         msg = 'This email is already registered. Please sign in instead.';
@@ -137,18 +139,6 @@ export const LoginView: React.FC = () => {
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-slate-700 font-bold uppercase mb-1">Account Role</label>
-                <select
-                  value={role}
-                  onChange={(e) => setRole(e.target.value as 'admin' | 'member')}
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 font-semibold bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                >
-                  <option value="admin">Administrator</option>
-                  <option value="member">Team Member</option>
-                </select>
               </div>
             </>
           )}

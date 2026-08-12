@@ -125,7 +125,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               name: nameStr,
               email: user.email || '',
               phone: '+91 98765 00000',
-              role: 'admin', // Default initial fallback role
+              role: 'member', // Default fallback role is strictly member
               status: 'active',
               initials,
               joinedDate: new Date().toISOString().split('T')[0],
