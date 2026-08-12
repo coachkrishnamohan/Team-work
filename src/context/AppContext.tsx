@@ -1,6 +1,24 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { 
+  onAuthStateChanged, 
+  signOut, 
+  User as FirebaseUser 
+} from 'firebase/auth';
+import { 
+  collection, 
+  doc, 
+  getDoc, 
+  setDoc, 
+  addDoc, 
+  updateDoc, 
+  deleteDoc, 
+  onSnapshot, 
+  query, 
+  where,
+  getDocs
+} from 'firebase/firestore';
+import { auth, db } from '../lib/firebase';
 import { TeamMember, Lead, ActivityLog, ActivityType, NavigationTab, LeadStatus } from '../types';
-import { INITIAL_TEAM_MEMBERS, INITIAL_LEADS, INITIAL_ACTIVITY_LOGS } from '../data/mockData';
 
 export interface ProductivityTimeframeStats {
   leadsWorked: number;
@@ -11,8 +29,8 @@ export interface ProductivityTimeframeStats {
 }
 
 interface AppContextType {
-  currentUser: TeamMember;
-  setCurrentUser: (user: TeamMember) => void;
+  currentUser: TeamMember | null;
+  authLoading: boolean;
   teamMembers: TeamMember[];
   leads: Lead[];
   activityLogs: ActivityLog[];
@@ -22,25 +40,25 @@ interface AppContextType {
   setSelectedMemberId: (id: string | null) => void;
   
   // Actions
-  switchUser: (userId: string) => void;
-  addTeamMember: (memberData: Omit<TeamMember, 'id' | 'joinedDate' | 'initials'>) => void;
-  updateTeamMember: (id: string, updates: Partial<TeamMember>) => void;
-  updateMemberTargets: (id: string, targets: { dailyTarget?: number; weeklyTarget?: number; monthlyTarget?: number }) => void;
-  removeTeamMember: (id: string) => void;
-  addLead: (leadData: Omit<Lead, 'id' | 'createdAt' | 'updatedAt' | 'assignedMemberName'>) => Lead;
-  updateLead: (id: string, updates: Partial<Lead>) => void;
-  deleteLead: (id: string) => void;
+  logout: () => Promise<void>;
+  addTeamMember: (memberData: Omit<TeamMember, 'id' | 'joinedDate' | 'initials'>) => Promise<void>;
+  updateTeamMember: (id: string, updates: Partial<TeamMember>) => Promise<void>;
+  updateMemberTargets: (id: string, targets: { dailyTarget?: number; weeklyTarget?: number; monthlyTarget?: number }) => Promise<void>;
+  removeTeamMember: (id: string) => Promise<void>;
+  addLead: (leadData: Omit<Lead, 'id' | 'createdAt' | 'updatedAt' | 'assignedMemberName'>) => Promise<Lead>;
+  updateLead: (id: string, updates: Partial<Lead>) => Promise<void>;
+  deleteLead: (id: string) => Promise<void>;
   addLeadActivity: (
     leadId: string,
     type: ActivityType,
     description: string,
     nextFollowUpDate?: string,
     newStatus?: LeadStatus
-  ) => void;
-  resetAllData: () => void;
-  clearDemoData: () => void;
+  ) => Promise<void>;
+  clearDemoData: () => Promise<void>;
+  resetAllData: () => Promise<void>;
   
-  // Metrics & Helpers (All dynamic from leads + activityLogs)
+  // Metrics & Helpers
   getMemberStats: (
     memberId: string, 
     timeframe?: 'today' | 'week' | 'month' | 'all' | 'custom',
@@ -73,72 +91,140 @@ interface AppContextType {
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
-const STORAGE_KEY_MEMBERS = 'team_lead_tracker_members_v2';
-const STORAGE_KEY_LEADS = 'team_lead_tracker_leads_v2';
-const STORAGE_KEY_LOGS = 'team_lead_tracker_logs_v2';
-const STORAGE_KEY_USER_ID = 'team_lead_tracker_current_user_v2';
-
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [teamMembers, setTeamMembers] = useState<TeamMember[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEY_MEMBERS);
-    return saved ? JSON.parse(saved) : INITIAL_TEAM_MEMBERS;
-  });
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [currentUser, setCurrentUser] = useState<TeamMember | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
 
-  const [leads, setLeads] = useState<Lead[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEY_LEADS);
-    return saved ? JSON.parse(saved) : INITIAL_LEADS;
-  });
-
-  const [activityLogs, setActivityLogs] = useState<ActivityLog[]>(() => {
-    const saved = localStorage.getItem(STORAGE_KEY_LOGS);
-    return saved ? JSON.parse(saved) : INITIAL_ACTIVITY_LOGS;
-  });
-
-  const [currentUser, setCurrentUser] = useState<TeamMember>(() => {
-    const savedUserId = localStorage.getItem(STORAGE_KEY_USER_ID);
-    if (savedUserId) {
-      const found = teamMembers.find((m) => m.id === savedUserId);
-      if (found) return found;
-    }
-    return teamMembers[1] || teamMembers[0]; // Default to Krishna or Admin
-  });
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [leads, setLeads] = useState<Lead[]>([]);
+  const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
 
   const [currentTab, setCurrentTab] = useState<NavigationTab>('dashboard');
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
 
-  // Sync state to localStorage
+  // 1. Auth Listener
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY_MEMBERS, JSON.stringify(teamMembers));
-  }, [teamMembers]);
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (user) {
+        try {
+          const userDocRef = doc(db, 'users', user.uid);
+          const userSnap = await getDoc(userDocRef);
+          
+          if (userSnap.exists()) {
+            setCurrentUser({ id: userSnap.id, ...userSnap.data() } as TeamMember);
+          } else {
+            // Default user profile fallback
+            const names = (user.email || 'User').split('@')[0].split('.');
+            const nameStr = names.map(n => n.charAt(0).toUpperCase() + n.slice(1)).join(' ');
+            const initials = nameStr.slice(0, 2).toUpperCase();
 
+            const newUser: TeamMember = {
+              id: user.uid,
+              name: nameStr,
+              email: user.email || '',
+              phone: '+91 98765 00000',
+              role: 'admin', // Default initial fallback role
+              status: 'active',
+              initials,
+              joinedDate: new Date().toISOString().split('T')[0],
+              dailyTarget: 20,
+              weeklyTarget: 100,
+              monthlyTarget: 400,
+            };
+
+            await setDoc(userDocRef, newUser);
+            setCurrentUser(newUser);
+          }
+        } catch (err) {
+          console.error('Error fetching user profile from Firestore:', err);
+        }
+      } else {
+        setCurrentUser(null);
+      }
+      setAuthLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // 2. Real-time Listeners for Users, Leads, Activities
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY_LEADS, JSON.stringify(leads));
-  }, [leads]);
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEY_LOGS, JSON.stringify(activityLogs));
-  }, [activityLogs]);
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEY_USER_ID, currentUser.id);
-  }, [currentUser]);
-
-  const switchUser = (userId: string) => {
-    const member = teamMembers.find((m) => m.id === userId);
-    if (member) {
-      setCurrentUser(member);
+    if (!currentUser) {
+      setTeamMembers([]);
+      setLeads([]);
+      setActivityLogs([]);
+      return;
     }
+
+    // Subscribe to Team Members (Users collection)
+    const usersUnsub = onSnapshot(collection(db, 'users'), (snapshot) => {
+      const members = snapshot.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      })) as TeamMember[];
+      setTeamMembers(members);
+
+      // Keep current user updated if changed in Firestore
+      const updatedSelf = members.find((m) => m.id === currentUser.id);
+      if (updatedSelf) {
+        setCurrentUser(updatedSelf);
+      }
+    }, (err) => console.error('Error listening to users:', err));
+
+    // Subscribe to Leads (Query based on Role for Firestore Security Rule compliance)
+    let leadsQuery = collection(db, 'leads') as any;
+    if (currentUser.role !== 'admin') {
+      leadsQuery = query(collection(db, 'leads'), where('assignedMemberId', '==', currentUser.id));
+    }
+
+    const leadsUnsub = onSnapshot(leadsQuery, (snapshot: any) => {
+      const leadList = snapshot.docs.map((doc: any) => ({
+        id: doc.id,
+        ...doc.data(),
+      })) as Lead[];
+
+      // Sort newest first
+      leadList.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      setLeads(leadList);
+    }, (err: any) => console.error('Error listening to leads:', err));
+
+    // Subscribe to Activities
+    const activitiesUnsub = onSnapshot(collection(db, 'activities'), (snapshot) => {
+      const logList = snapshot.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      })) as ActivityLog[];
+
+      // Sort newest first
+      logList.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
+      setActivityLogs(logList);
+    }, (err) => console.error('Error listening to activities:', err));
+
+    return () => {
+      usersUnsub();
+      leadsUnsub();
+      activitiesUnsub();
+    };
+  }, [currentUser?.id, currentUser?.role]);
+
+  // Actions
+  const logout = async () => {
+    await signOut(auth);
+    setCurrentUser(null);
   };
 
-  const addTeamMember = (memberData: Omit<TeamMember, 'id' | 'joinedDate' | 'initials'>) => {
+  const addTeamMember = async (memberData: Omit<TeamMember, 'id' | 'joinedDate' | 'initials'>) => {
     const names = memberData.name.trim().split(' ');
     const initials = names.length >= 2 
       ? (names[0][0] + names[names.length - 1][0]).toUpperCase()
       : memberData.name.slice(0, 2).toUpperCase();
 
+    const newId = `mem-${Date.now()}`;
     const newMember: TeamMember = {
       ...memberData,
-      id: `mem-${Date.now()}`,
+      id: newId,
       initials,
       joinedDate: new Date().toISOString().split('T')[0],
       status: 'active',
@@ -147,124 +233,101 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       monthlyTarget: memberData.monthlyTarget ?? 400,
     };
 
-    setTeamMembers((prev) => [...prev, newMember]);
+    await setDoc(doc(db, 'users', newId), newMember);
   };
 
-  const updateTeamMember = (id: string, updates: Partial<TeamMember>) => {
-    setTeamMembers((prev) =>
-      prev.map((m) => {
-        if (m.id === id) {
-          let updatedInitials = m.initials;
-          if (updates.name && updates.name.trim() !== m.name) {
-            const names = updates.name.trim().split(' ');
-            updatedInitials = names.length >= 2
-              ? (names[0][0] + names[names.length - 1][0]).toUpperCase()
-              : updates.name.slice(0, 2).toUpperCase();
-          }
-          const updated = {
-            ...m,
-            ...updates,
-            initials: updatedInitials,
-          };
-          if (currentUser.id === id) {
-            setCurrentUser(updated);
-          }
-          return updated;
-        }
-        return m;
-      })
-    );
+  const updateTeamMember = async (id: string, updates: Partial<TeamMember>) => {
+    let updatedInitials = updates.initials;
+    if (updates.name) {
+      const names = updates.name.trim().split(' ');
+      updatedInitials = names.length >= 2
+        ? (names[0][0] + names[names.length - 1][0]).toUpperCase()
+        : updates.name.slice(0, 2).toUpperCase();
+    }
+
+    const payload: any = { ...updates };
+    if (updatedInitials) payload.initials = updatedInitials;
+
+    await updateDoc(doc(db, 'users', id), payload);
   };
 
-  const updateMemberTargets = (
+  const updateMemberTargets = async (
     id: string, 
     targets: { dailyTarget?: number; weeklyTarget?: number; monthlyTarget?: number }
   ) => {
-    updateTeamMember(id, targets);
+    await updateTeamMember(id, targets);
   };
 
-  const removeTeamMember = (id: string) => {
-    const admin = teamMembers.find((m) => m.role === 'admin') || teamMembers[0];
-    setLeads((prev) =>
-      prev.map((lead) => {
-        if (lead.assignedMemberId === id) {
-          return {
-            ...lead,
-            assignedMemberId: admin.id,
-            assignedMemberName: admin.name,
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return lead;
-      })
-    );
-
-    setTeamMembers((prev) => prev.filter((m) => m.id !== id));
-
-    if (currentUser.id === id) {
-      setCurrentUser(admin);
+  const removeTeamMember = async (id: string) => {
+    const admin = teamMembers.find((m) => m.role === 'admin') || currentUser;
+    if (admin) {
+      // Reassign member's leads to admin
+      const memberLeads = leads.filter((l) => l.assignedMemberId === id);
+      for (const lead of memberLeads) {
+        await updateDoc(doc(db, 'leads', lead.id), {
+          assignedMemberId: admin.id,
+          assignedMemberName: admin.name,
+          updatedAt: new Date().toISOString(),
+        });
+      }
     }
+
+    // Set member inactive
+    await updateDoc(doc(db, 'users', id), { status: 'inactive' });
   };
 
-  const addLead = (leadData: Omit<Lead, 'id' | 'createdAt' | 'updatedAt' | 'assignedMemberName'>): Lead => {
+  const addLead = async (leadData: Omit<Lead, 'id' | 'createdAt' | 'updatedAt' | 'assignedMemberName'>): Promise<Lead> => {
     const assignedMember = teamMembers.find((m) => m.id === leadData.assignedMemberId) || currentUser;
     const nowISO = new Date().toISOString();
     const todayStr = nowISO.split('T')[0];
 
-    const newLead: Lead = {
+    const newLeadDoc = {
       ...leadData,
-      id: `lead-${Date.now()}`,
-      assignedMemberName: assignedMember.name,
+      assignedMemberName: assignedMember ? assignedMember.name : 'Unassigned',
+      createdBy: currentUser ? currentUser.id : 'system',
       createdAt: nowISO,
       updatedAt: nowISO,
     };
 
-    setLeads((prev) => [newLead, ...prev]);
+    const docRef = await addDoc(collection(db, 'leads'), newLeadDoc);
+    const createdLead: Lead = { id: docRef.id, ...newLeadDoc };
 
-    // Add activity log
-    const newLog: ActivityLog = {
-      id: `log-${Date.now()}`,
-      leadId: newLead.id,
-      leadName: newLead.name,
-      memberId: currentUser.id,
-      memberName: currentUser.name,
+    // Log Creation Activity
+    await addDoc(collection(db, 'activities'), {
+      leadId: docRef.id,
+      leadName: newLeadDoc.name,
+      memberId: currentUser ? currentUser.id : 'system',
+      memberName: currentUser ? currentUser.name : 'System',
       actionType: 'Created',
-      description: `Added lead from ${newLead.source} and assigned to ${assignedMember.name}`,
+      description: `Added lead from ${newLeadDoc.source} and assigned to ${assignedMember ? assignedMember.name : 'Unassigned'}`,
       timestamp: nowISO,
       date: todayStr,
+    });
+
+    return createdLead;
+  };
+
+  const updateLead = async (id: string, updates: Partial<Lead>) => {
+    let updatedMemberName = updates.assignedMemberName;
+    if (updates.assignedMemberId) {
+      const member = teamMembers.find((m) => m.id === updates.assignedMemberId);
+      if (member) updatedMemberName = member.name;
+    }
+
+    const payload: any = {
+      ...updates,
+      updatedAt: new Date().toISOString(),
     };
-    setActivityLogs((prev) => [newLog, ...prev]);
+    if (updatedMemberName) payload.assignedMemberName = updatedMemberName;
 
-    return newLead;
+    await updateDoc(doc(db, 'leads', id), payload);
   };
 
-  const updateLead = (id: string, updates: Partial<Lead>) => {
-    setLeads((prev) =>
-      prev.map((lead) => {
-        if (lead.id === id) {
-          let updatedMemberName = lead.assignedMemberName;
-          if (updates.assignedMemberId) {
-            const member = teamMembers.find((m) => m.id === updates.assignedMemberId);
-            if (member) updatedMemberName = member.name;
-          }
-          return {
-            ...lead,
-            ...updates,
-            assignedMemberName: updatedMemberName,
-            updatedAt: new Date().toISOString(),
-          };
-        }
-        return lead;
-      })
-    );
+  const deleteLead = async (id: string) => {
+    await deleteDoc(doc(db, 'leads', id));
   };
 
-  const deleteLead = (id: string) => {
-    setLeads((prev) => prev.filter((l) => l.id !== id));
-    setActivityLogs((prev) => prev.filter((log) => log.leadId !== id));
-  };
-
-  const addLeadActivity = (
+  const addLeadActivity = async (
     leadId: string,
     type: ActivityType,
     description: string,
@@ -272,7 +335,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     newStatus?: LeadStatus
   ) => {
     const lead = leads.find((l) => l.id === leadId);
-    if (!lead) return;
+    if (!lead || !currentUser) return;
 
     const nowISO = new Date().toISOString();
     const todayStr = nowISO.split('T')[0];
@@ -293,10 +356,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       leadUpdates.status = newStatus;
     }
 
-    updateLead(leadId, leadUpdates);
+    await updateLead(leadId, leadUpdates);
 
-    const newLog: ActivityLog = {
-      id: `log-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+    await addDoc(collection(db, 'activities'), {
       leadId: lead.id,
       leadName: lead.name,
       memberId: currentUser.id,
@@ -305,30 +367,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       description,
       timestamp: nowISO,
       date: todayStr,
-    };
-
-    setActivityLogs((prev) => [newLog, ...prev]);
+    });
   };
 
-  const resetAllData = () => {
-    setTeamMembers(INITIAL_TEAM_MEMBERS);
-    setLeads(INITIAL_LEADS);
-    setActivityLogs(INITIAL_ACTIVITY_LOGS);
-    setCurrentUser(INITIAL_TEAM_MEMBERS[1]);
-    localStorage.removeItem(STORAGE_KEY_MEMBERS);
-    localStorage.removeItem(STORAGE_KEY_LEADS);
-    localStorage.removeItem(STORAGE_KEY_LOGS);
-    localStorage.removeItem(STORAGE_KEY_USER_ID);
+  const clearDemoData = async () => {
+    // Delete all leads
+    const leadsSnap = await getDocs(collection(db, 'leads'));
+    for (const d of leadsSnap.docs) {
+      await deleteDoc(doc(db, 'leads', d.id));
+    }
+
+    // Delete all activity logs
+    const activitiesSnap = await getDocs(collection(db, 'activities'));
+    for (const d of activitiesSnap.docs) {
+      await deleteDoc(doc(db, 'activities', d.id));
+    }
   };
 
-  const clearDemoData = () => {
-    setLeads([]);
-    setActivityLogs([]);
-    localStorage.setItem(STORAGE_KEY_LEADS, JSON.stringify([]));
-    localStorage.setItem(STORAGE_KEY_LOGS, JSON.stringify([]));
+  const resetAllData = async () => {
+    await clearDemoData();
   };
 
-  // Helper: Overall Team Stats (100% derived from actual lead records)
+  // Metrics Helpers (Pure calculations from Firestore synced state)
   const getTeamStats = () => {
     const totalLeads = leads.length;
     const newLeads = leads.filter((l) => l.status === 'New').length;
@@ -352,7 +412,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Helper: Individual Member Stats (100% derived from actual lead records & logs)
   const getMemberStats = (
     memberId: string, 
     timeframe: 'today' | 'week' | 'month' | 'all' | 'custom' = 'all',
@@ -380,7 +439,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const followUpsCompleted = memberLogs.filter((a) => a.actionType === 'Follow-up').length;
 
-    // Filter leads worked in this timeframe
     let leadsWorked = 0;
     let interestedLeads = 0;
     let conversions = 0;
@@ -390,7 +448,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       interestedLeads = memberLeads.filter((l) => l.status === 'Interested').length;
       conversions = memberLeads.filter((l) => l.status === 'Converted').length;
     } else {
-      // Find unique lead IDs worked during this timeframe
       const uniqueLeadIdsInLogs = new Set(memberLogs.map((a) => a.leadId));
       
       const leadsWorkedInLogs = memberLeads.filter((l) => {
@@ -403,8 +460,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
       leadsWorked = leadsWorkedInLogs.length;
-
-      // Interested/Converted created/updated or currently assigned in period
       interestedLeads = memberLeads.filter((l) => l.status === 'Interested').length;
       conversions = memberLeads.filter((l) => l.status === 'Converted').length;
     }
@@ -422,15 +477,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Helper: "My Work" Personal Productivity stats for Today, This Week, This Month
   const getMyWorkStats = (memberId: string) => {
     const now = new Date();
     const todayStr = now.toISOString().split('T')[0];
-    
-    // Start of current week (Monday or 7 days back)
     const sevenDaysAgoStr = new Date(now.getTime() - 7 * 86400000).toISOString().split('T')[0];
-    
-    // Start of current month (YYYY-MM-01)
     const monthStartStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
 
     const myLeads = leads.filter((l) => l.assignedMemberId === memberId);
@@ -439,7 +489,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const computeTimeframe = (startDateStr: string, isTodayOnly: boolean): ProductivityTimeframeStats => {
       const logsInPeriod = myLogs.filter((a) => (isTodayOnly ? a.date === startDateStr : a.date >= startDateStr));
 
-      // Leads worked in period
       const uniqueLeadIdsInLogs = new Set(logsInPeriod.map((a) => a.leadId));
       const leadsWorked = myLeads.filter((l) => {
         if (uniqueLeadIdsInLogs.has(l.id)) return true;
@@ -453,7 +502,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const followUpsCompleted = logsInPeriod.filter((a) => a.actionType === 'Follow-up').length;
 
-      // Interested & Converted
       const interestedLeads = myLeads.filter((l) => l.status === 'Interested').length;
       const conversions = myLeads.filter((l) => l.status === 'Converted').length;
 
@@ -477,7 +525,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     <AppContext.Provider
       value={{
         currentUser,
-        setCurrentUser,
+        authLoading,
         teamMembers,
         leads,
         activityLogs,
@@ -485,7 +533,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCurrentTab,
         selectedMemberId,
         setSelectedMemberId,
-        switchUser,
+        logout,
         addTeamMember,
         updateTeamMember,
         updateMemberTargets,
@@ -494,8 +542,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateLead,
         deleteLead,
         addLeadActivity,
-        resetAllData,
         clearDemoData,
+        resetAllData,
         getMemberStats,
         getTeamStats,
         getMyWorkStats,
@@ -513,4 +561,3 @@ export const useApp = () => {
   }
   return context;
 };
-

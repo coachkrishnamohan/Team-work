@@ -12,11 +12,27 @@ import { AdminPanelView } from './components/AdminPanelView';
 import { MemberPerformanceView } from './components/MemberPerformanceView';
 import { AddLeadModal } from './components/AddLeadModal';
 import { AddMemberModal } from './components/AddMemberModal';
+import { LoginView } from './components/LoginView';
 
 const AppContent: React.FC = () => {
-  const { currentTab, selectedMemberId, currentUser } = useApp();
+  const { currentTab, selectedMemberId, currentUser, authLoading } = useApp();
   const [isAddLeadOpen, setIsAddLeadOpen] = useState(false);
   const [isAddMemberOpen, setIsAddMemberOpen] = useState(false);
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4 text-white">
+        <div className="h-10 w-10 rounded-2xl bg-blue-600 flex items-center justify-center font-extrabold text-xl shadow-lg mb-3 animate-pulse">
+          TL
+        </div>
+        <p className="text-sm font-bold text-slate-300">Connecting to Team Lead Tracker...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return <LoginView />;
+  }
 
   const renderActiveView = () => {
     if (selectedMemberId) {
