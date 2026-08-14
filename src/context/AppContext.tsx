@@ -103,40 +103,90 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentTab, setCurrentTab] = useState<NavigationTab>('dashboard');
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
 
-  // 1. Auth Listener
+  // 1. Auth Listener - Wait for Firestore user document to load before resolving role
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (user) {
+        setAuthLoading(true);
         try {
           const userDocRef = doc(db, 'users', user.uid);
           const userSnap = await getDoc(userDocRef);
           
+          let userData: any = null;
+          let docId = user.uid;
+
           if (userSnap.exists()) {
-            setCurrentUser({ id: userSnap.id, ...userSnap.data() } as TeamMember);
+            userData = userSnap.data();
+            docId = userSnap.id;
           } else {
-            // Default user profile fallback
-            const names = (user.email || 'User').split('@')[0].split('.');
-            const nameStr = names.map(n => n.charAt(0).toUpperCase() + n.slice(1)).join(' ');
-            const initials = nameStr.slice(0, 2).toUpperCase();
+            // Check if there is an existing user document matching by email (in case created with custom ID)
+            const q = query(collection(db, 'users'), where('email', '==', user.email));
+            const querySnap = await getDocs(q);
+            
+            if (!querySnap.empty) {
+              const matchedDoc = querySnap.docs[0];
+              const existingData = matchedDoc.data();
+              userData = {
+                ...existingData,
+                id: user.uid,
+                uid: user.uid,
+              };
+              docId = user.uid;
+              // Ensure the Firestore user document exists at /users/{currentUser.uid} with matching ID
+              await setDoc(userDocRef, userData);
+            } else {
+              // Create new member profile if no document exists in Firestore
+              const names = (user.email || 'User').split('@')[0].split('.');
+              const nameStr = names.map(n => n.charAt(0).toUpperCase() + n.slice(1)).join(' ');
+              const initials = nameStr.slice(0, 2).toUpperCase();
 
-            const newUser: TeamMember = {
-              id: user.uid,
-              name: nameStr,
-              email: user.email || '',
-              phone: '+91 98765 00000',
-              role: 'member', // Default fallback role is strictly member
-              status: 'active',
-              initials,
-              joinedDate: new Date().toISOString().split('T')[0],
-              dailyTarget: 20,
-              weeklyTarget: 100,
-              monthlyTarget: 400,
-            };
+              userData = {
+                id: user.uid,
+                uid: user.uid,
+                name: nameStr,
+                email: user.email || '',
+                phone: '+91 98765 00000',
+                role: 'member',
+                status: 'active',
+                initials,
+                joinedDate: new Date().toISOString().split('T')[0],
+                dailyTarget: 20,
+                weeklyTarget: 100,
+                monthlyTarget: 400,
+                createdAt: new Date().toISOString(),
+              };
 
-            await setDoc(userDocRef, newUser);
-            setCurrentUser(newUser);
+              await setDoc(userDocRef, userData);
+              docId = user.uid;
+            }
           }
+
+          // Exact role resolution from Firestore document data
+          const rawRole = String(userData?.role || '').toLowerCase().trim();
+          const resolvedRole: 'admin' | 'member' = rawRole === 'admin' ? 'admin' : 'member';
+
+          // Debugging console logs as required
+          console.log('currentUser.uid:', user.uid);
+          console.log('Firestore user document ID:', docId);
+          console.log('Firestore user document data:', userData);
+          console.log('resolved role:', resolvedRole);
+
+          const finalUser: TeamMember = {
+            id: user.uid,
+            name: userData.name || (user.email || 'User').split('@')[0],
+            email: userData.email || user.email || '',
+            phone: userData.phone || '+91 98765 00000',
+            role: resolvedRole,
+            status: userData.status || 'active',
+            initials: userData.initials || (userData.name ? userData.name.slice(0, 2).toUpperCase() : 'U'),
+            joinedDate: userData.joinedDate || new Date().toISOString().split('T')[0],
+            dailyTarget: userData.dailyTarget ?? 20,
+            weeklyTarget: userData.weeklyTarget ?? 100,
+            monthlyTarget: userData.monthlyTarget ?? 400,
+          };
+
+          setCurrentUser(finalUser);
         } catch (err) {
           console.error('Error fetching user profile from Firestore:', err);
         }
@@ -166,10 +216,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })) as TeamMember[];
       setTeamMembers(members);
 
-      // Keep current user updated if changed in Firestore
-      const updatedSelf = members.find((m) => m.id === currentUser.id);
+      // Keep current user updated if changed in Firestore in real time
+      const updatedSelf = members.find((m) => m.id === currentUser.id || m.email === currentUser.email);
       if (updatedSelf) {
-        setCurrentUser(updatedSelf);
+        const rawRole = String(updatedSelf.role || '').toLowerCase().trim();
+        const resolvedRole: 'admin' | 'member' = rawRole === 'admin' ? 'admin' : 'member';
+        
+        if (updatedSelf.role !== currentUser.role || updatedSelf.name !== currentUser.name) {
+          console.log('currentUser.uid:', currentUser.id);
+          console.log('Firestore user document ID:', updatedSelf.id);
+          console.log('Firestore user document data:', updatedSelf);
+          console.log('resolved role:', resolvedRole);
+
+          setCurrentUser({
+            ...updatedSelf,
+            id: currentUser.id,
+            role: resolvedRole,
+          });
+        }
       }
     }, (err) => console.error('Error listening to users:', err));
 
